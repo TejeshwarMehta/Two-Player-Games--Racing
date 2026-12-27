@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Racing Car Competition</title>
+<style>
+  /* The signal fills the sky, so nothing else on screen uses its colours. */
+  :root {
+    --white: #fff;
+    --black: #14171a;
+    --signal: #cdd6dd;
+    --ink: var(--black);
+  }
+  * { box-sizing: border-box; margin: 0; }
+  [hidden] { display: none !important; }
+  body {
+    height: 100vh;
+    min-height: 480px;
+    position: relative;
+    overflow-x: hidden;
+    background: var(--signal);
+    color: var(--ink);
+    font-family: Bahnschrift, "DIN Alternate", "Roboto Condensed", "Arial Narrow", sans-serif;
+    font-size: 1.125rem;
+    line-height: 1.4;
+  }
+  body[data-signal="red"]    { --signal: #c4122f; --ink: var(--white); }
+  body[data-signal="amber"]  { --signal: #ffb000; --ink: var(--black); }
+  body[data-signal="blue"]   { --signal: #0b57b7; --ink: var(--white); }
+  body[data-signal="green"]  { --signal: #007a3d; --ink: var(--white); }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+  /* An overhead road sign */
+  main {
+    position: absolute;
+    top: 1.25rem;
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: calc(100% - 2rem);
+    display: grid;
+    justify-items: center;
+    gap: .6rem;
+    padding: 1.1rem 2rem 1.25rem;
+    text-align: center;
+    background: var(--signal);
+    border: 5px solid var(--ink);
+    border-radius: 14px;
+  }
+  h1 { font-size: clamp(2rem, 4.5vw, 3.75rem); line-height: 1.05; font-weight: 700; overflow-wrap: anywhere; }
+  body[data-phase="wait"] h1, body[data-phase="go"] h1 { font-size: clamp(5rem, 13vw, 10rem); line-height: .9; min-width: 2.6em; }
+  #detail { max-width: 62ch; }
+  #detail:empty { display: none; }
+
+  form { display: grid; gap: 1rem; justify-items: center; }
+  button { font: inherit; border-radius: 4px; }
+  button { padding: .6rem 1.5rem; border: 2px solid var(--ink); background: transparent; color: var(--ink); cursor: pointer; }
+  form button { background: var(--black); color: var(--white); font-weight: 700; }
+  :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+
+  .driver {
+    position: absolute;
+    bottom: 1.25rem;
+    display: flex;
+    align-items: center;
+    gap: .75rem;
+    max-width: calc(50% - 1.5rem);
+    padding: .75rem 1.1rem .85rem .85rem;
+    background: var(--black);
+    color: var(--white);
+    border-radius: 10px;
+  }
+  .driver:nth-of-type(1) { left: 1.25rem; }
+  .driver:nth-of-type(2) { right: 1.25rem; }
+  .driver div { min-width: 0; }
+  .name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button:disabled { opacity: .6; cursor: default; }
+  kbd {
+    flex: none;
+    width: 2.75rem;
+    height: 2.75rem;
+    display: grid;
+    place-items: center;
+    font: inherit;
+    font-size: 1.5rem;
+    font-weight: 700;
+    background: var(--white);
+    color: var(--black);
+    border-radius: 6px;
+    box-shadow: 0 4px 0 #aeb5bb;
+  }
+</style>
+</head>
+<body data-phase="setup">
+
+<canvas id="city" role="img" aria-label="Two racing cars on a city street"></canvas>
+
+<main>
+  <h1 id="headline" aria-live="polite">Racing Car Competition</h1>
+  <p id="detail">Hit your key when the lights and sky turn green. Any other colour is a trick: press early and your rival gets the point. First to 7 wins the race.</p>
+  <form id="setup">
+    <button disabled>Loading the city…</button>
+  </form>
+</main>
+
+<section class="driver"><kbd>A</kbd><div><p class="name">Player 1</p><p class="score">0 of 7</p></div></section>
+<section class="driver"><kbd>L</kbd><div><p class="name">Player 2</p><p class="score">0 of 7</p></div></section>
+
+<script>
+// ---- Settings you can change ----
+const KEYS = ['KeyA', 'KeyL'];              // physical keys, so Caps Lock doesn't matter
+const WINS_NEEDED = 7;                      // points needed to win the race
+const MAX_DECOYS = 3;                       // trick colours shown before green
+const HOLD_MS = [900, 2200];                // how long each colour stays up
+const SECOND_PRESS_MS = 700;                // how late the slower player can press and still get a time
+const DRIVE_MS = 3200;                      // how long a normal drive to the next lights takes
+const STILL = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const BLOCK = 110;                          // metres between traffic lights
+const GAP = 8;                              // metres the second car stops behind the round's winner
+</script>
+<script src="textures.js?v=16"></script>
+<script src="city.js?v=16"></script>
+<script>
+// ==================== The game ====================
+const $ = id => document.getElementById(id);
+const plates = [...document.querySelectorAll('.driver')];
+const names = ['Player 1', 'Player 2'];
+let phase = 'setup';                        // setup, wait, go, driving, paused, finished
+let wins = [0, 0], best, times, greenAt, winner, early, timer;
+let cars = [0, 0];                          // metres each car has driven
+let blocks = 0;                             // sets of traffic lights the cars have driven to
+const TRICKS = ['red', 'amber', 'blue'];    // every colour except green
+let opening = null;                         // the colour the last round started with
+let finishAt = null;                        // where the finish arch stands, once someone is winning
+
+const random = (min, max) => min + Math.random() * (max - min);
+const ms = t => `${Math.round(t)} ms`;
+
+// The signal colours come from the style sheet; read once, as numbers the 3D city can use.
+const SIGNALS = Object.fromEntries(['red', 'amber', 'blue', 'green'].map(name => {
+  document.body.dataset.signal = name;
+  const hex = getComputedStyle(document.body).getPropertyValue('--signal').trim();
+  return [name, [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255)];
+}));
+delete document.body.dataset.signal;
+
+let signal = null, queued = false;
+function paint(moving) { city.draw(cars, signal && SIGNALS[signal], moving, finishAt); }
+// Draws once with the next screen refresh, however often it is called, so key presses never wait for drawing.
+function redraw() {
+  if (queued) return;
+  queued = true;
+  requestAnimationFrame(() => {
+    queued = false;
+    if (phase !== 'driving' || STILL) paint(false);       // a drive draws its own frames
+  });
+}
+function setPhase(next) { phase = document.body.dataset.phase = next; }
+function setSignal(colour) {
+  signal = colour;
+  if (colour) document.body.dataset.signal = colour;
+  else delete document.body.dataset.signal;
+  redraw();
+}
+function say(headline, detail = '') {
+  $('headline').textContent = headline;
+  $('detail').textContent = detail;
+}
+function showScores() {
+  plates.forEach((plate, i) => {
+    plate.querySelector('.name').textContent = names[i];
+    plate.querySelector('.score').textContent = `${wins[i]} of ${WINS_NEEDED}`;
+  });
+}
+
+// Every round takes both cars to the next lights: the round's winner in front, the other just behind.
+function targets(ahead) {
+  return [0, 1].map(i => blocks * BLOCK - (i === ahead ? 0 : GAP));
+}
+
+function drive(ahead) {
+  const from = [...cars], to = targets(ahead), began = performance.now();
+  const ease = t => t * t * (3 - 2 * t);
+  const DELAY = .12;                        // the second car sets off this much later
+  let last = 0;
+  const frame = now => {                    // now: the screen refresh this frame is for, which keeps motion even
+    if (phase !== 'driving') return;
+    const t = Math.min(1, Math.max(0, (now - began) / DRIVE_MS));
+    if (last) city.frameTook(now - last);
+    last = now;
+    const first = ease(t), second = ease(Math.max(0, (t - DELAY) / (1 - DELAY)));
+    cars[ahead] = from[ahead] + (to[ahead] - from[ahead]) * first;
+    cars[1 - ahead] = from[1 - ahead] + (to[1 - ahead] - from[1 - ahead]) * second;
+    paint(true);
+    if (t < 1) requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
+function newRace() {
+  wins = [0, 0];
+  cars = [0, 0];
+  blocks = 0;
+  finishAt = null;
+  best = [Infinity, Infinity];
+  $('setup').hidden = true;
+  showScores();
+  startRound();
+}
+
+function startRound() {
+  clearTimeout(timer);
+  times = [null, null];
+  winner = early = null;                    // who pressed first on green, or who pressed too early
+  setPhase('wait');
+  say('Hold');
+  let decoys = Math.floor(random(0, MAX_DECOYS + 1));
+  const another = not => { const others = TRICKS.filter(c => c !== not); return others[Math.floor(Math.random() * others.length)]; };
+  let colour = opening = another(opening);  // a random first colour, never the same as last round's
+  setSignal(colour);
+  const step = () => {
+    if (decoys-- > 0) {
+      setSignal(colour = another(colour));
+      timer = setTimeout(step, random(...HOLD_MS));
+    } else {
+      goGreen();
+    }
+  };
+  timer = setTimeout(step, random(...HOLD_MS));
+}
+
+function goGreen() {
+  setPhase('go');
+  say('Go');
+  setSignal('green');
+  greenAt = performance.now();
+}
+
+function press(player, at) {
+  if (phase === 'wait') {
+    // Too early: the rival gets the point and drives ahead, just as if they had won the round.
+    clearTimeout(timer);
+    early = player;
+    endRound(1 - player);
+  } else if (phase === 'go') {
+    // First correct press: that player's car sets off at once.
+    winner = player;
+    clock(player, at);
+    endRound(player);
+  } else if (phase === 'driving' && winner === 1 - player && times[player] === null && at - greenAt - times[winner] < SECOND_PRESS_MS) {
+    clock(player, at);                      // only notes the slower player's time
+    say(...result());
+  }
+}
+
+function clock(player, at) {
+  times[player] = Math.max(0, at - greenAt);
+  best[player] = Math.min(best[player], times[player]);
+}
+
+// The headline and detail for the round just played.
+function result() {
+  const list = (values, label) => values.map((t, i) => t !== null && t < Infinity ? `${names[i]}${label}: ${ms(t)}.` : '').filter(Boolean).join(' ');
+  const champion = wins.indexOf(WINS_NEEDED);
+  if (champion >= 0) return [`${names[champion]} wins the race`, list(best, "'s fastest")];
+  if (early !== null) return [`Too early, ${names[early]}`, `The point goes to ${names[1 - early]}.`];
+  return [`${names[winner]} was first`, list(times, '')];
+}
+
+function endRound(player) {
+  blocks++;
+  wins[player]++;
+  const won = wins[player] === WINS_NEEDED;
+  if (won) finishAt = blocks * BLOCK - 3;
+  showScores();
+  setPhase('driving');
+  say(...result());                         // stays up until the next round's colours start
+  if (STILL) cars = targets(player);
+  setSignal(null);                          // daylight while driving
+  if (!STILL) drive(player);
+  timer = setTimeout(() => {
+    cars = targets(player);
+    city.driveEnded();
+    if (!won) return startRound();
+    const [headline, detail] = result();
+    setPhase('finished');
+    say(headline, `${detail} Press Space to race again.`.trim());
+    redraw();
+  }, DRIVE_MS);
+}
+
+addEventListener('keydown', e => {
+  if (e.repeat || phase === 'setup') return;
+  const player = KEYS.indexOf(e.code);
+  if (player >= 0) return press(player, e.timeStamp);
+  if (e.code === 'Space' && e.target.tagName !== 'BUTTON') {
+    e.preventDefault();
+    if (phase === 'paused') startRound();
+    if (phase === 'finished') newRace();
+  }
+});
+
+// Leaving the window mid-round would make the round unfair, so it is replayed.
+addEventListener('blur', () => {
+  if (phase !== 'wait' && phase !== 'go') return;
+  clearTimeout(timer);
+  setPhase('paused');
+  setSignal(null);
+  say('Round paused', 'You left the game window. The round is replayed when you come back.');
+});
+addEventListener('focus', () => { if (phase === 'paused') startRound(); });
+
+$('setup').addEventListener('submit', e => {
+  e.preventDefault();
+  document.activeElement.blur();
+  newRace();
+});
+
+addEventListener('resize', () => redraw());
+city.ready.catch(console.error).finally(() => {
+  Object.assign($('setup').querySelector('button'), { disabled: false, textContent: 'Start race' });
+  redraw();
+});
+</script>
+</body>
+</html>
