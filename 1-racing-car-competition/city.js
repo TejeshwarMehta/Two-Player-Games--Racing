@@ -22,7 +22,7 @@ const city = (() => {
   const canvas = document.getElementById('city');
   const gl = canvas.getContext('webgl2', { antialias: true, powerPreference: 'high-performance' });
   // Without WebGL 2 the page background still shows the signal, so the game stays playable.
-  if (!gl) { canvas.hidden = true; return { draw() {}, frameTook() {}, driveEnded() {}, ready: Promise.resolve() }; }
+  if (!gl) { canvas.hidden = true; return { draw() {}, frameTook() {}, driveEnded() {}, setPixel() {}, ready: Promise.resolve() }; }
 
   const ROAD = 7, WALK = 4, LANE = 2.4;
   const MAX_BLOCKS = WINS_NEEDED * 2;       // the longest possible race
@@ -31,6 +31,7 @@ const city = (() => {
   const SHADOW_SIZE = 2048, SPLITS = [16, 48, 150], REFLECTION_SIZE = 256;
   const PLAIN = 0, ASPHALT = 1, BRICK = 2, BRICK_2 = 3, PAVING = 4, LENS = 5, PAINT = 6, LEAF = 7, GLOSS = 8, METAL = 9, MARKING = 10, PLACE = 5;
   const GREY = v => [v, v, v];
+  const PIXEL_ROWS = 240;                   // about how many rows of pixels the Pixel look has: fewer means bigger squares
   const LOD_AT = [40, 95];                  // metres where the second and third levels of detail begin
   const REACH = { building: 430, street: 430, tree: 260, car: 200, lamp: 160 };   // furthest drawing distances
 
@@ -398,6 +399,16 @@ const city = (() => {
       return c + (1.0 - tint) * vec3(1.0, 0.95, 0.8) * smoothstep(0.9993, 0.9997, dot(d, sun));
     }`;
 
+  // The Pixel look: few colours, with a fixed dot pattern where two of them meet
+  const PIXEL_LOOK = `
+    uniform float pixel;                    // pixel = 1 for the Pixel look
+    float dots2(vec2 a) { a = floor(a); return fract(a.x / 2.0 + a.y * a.y * 0.75); }
+    vec3 look(vec3 c) {
+      if (pixel < 0.5) return c;
+      c = mix(vec3(dot(c, vec3(0.3, 0.6, 0.1))), c, 1.2);
+      float dots = dots2(gl_FragCoord.xy * 0.5) * 0.25 + dots2(gl_FragCoord.xy);
+      return clamp(floor(c * 7.0 + 0.5 + (dots - 0.47) * 0.7) / 7.0, 0.0, 1.0);
+    }`;
   const FRAGMENT = `#version 300 es
     precision highp float;
     precision highp sampler2DArray;
@@ -414,6 +425,7 @@ const city = (() => {
     uniform vec3 splits, texel, eye, viewEye, viewForward, lens;
     uniform float simple;                   // simple = 1 while drawing into a reflection
     ${SKY}
+    ${PIXEL_LOOK}
     vec3 linear(vec3 c) { return pow(max(c, 0.0), vec3(2.2)); }
 
     // ---- Cascaded shadow maps: sharp near the cars, coarser further off ----
@@ -521,7 +533,7 @@ const city = (() => {
       vec3 px = dFdx(vPos), py = dFdy(vPos);
       vec2 ux = dFdx(vUV), uy = dFdy(vUV);
 
-      if (mat == ${LENS}) { result = vec4(mix(lens * 1.25 + 0.12, lens * 0.75, smoothstep(0.2, 1.0, vUV.x)), 1.0); return; }
+      if (mat == ${LENS}) { result = vec4(look(mix(lens * 1.25 + 0.12, lens * 0.75, smoothstep(0.2, 1.0, vUV.x))), 1.0); return; }
       if (mat == ${LEAF}) {
         vec4 tex = texture(leafMap, vUV);
         
@@ -608,7 +620,7 @@ const city = (() => {
       col = pow(col, vec3(1.0 / 2.2));
       col = mix(col, dot(col, vec3(0.3, 0.6, 0.1)) * (signal * 1.15 + 0.12), tint * 0.42);       // the signal washes over the city
       col = mix(col, skyBase(normalize(vec3(-v.x, max(-v.y, 0.0), -v.z))), smoothstep(60.0, 400.0, dist));
-      result = vec4(col, 1.0);
+      result = vec4(look(col), 1.0);
     }`;
 
   const SHADOW_FRAGMENT = `#version 300 es
@@ -647,7 +659,8 @@ const city = (() => {
     in vec3 dir;
     out vec4 result;
     ${SKY}
-    void main() { result = vec4(skyFull(normalize(dir)), 1.0); }`;
+    ${PIXEL_LOOK}
+    void main() { result = vec4(look(skyFull(normalize(dir))), 1.0); }`;
 
   function program(vs, fs) {
     const p = gl.createProgram();
@@ -1192,10 +1205,10 @@ const city = (() => {
 
   // moving: true during a drive. finishAt: where the finish arch stands, or null.
   const lensOff = [.12, .12, .13], eyeAt = { x: 0, z: 0, cos: 1, sin: 0 }, targetAt = { x: 0, z: 0, cos: 1, sin: 0 };
-  let turn = 0, detail = 1, still = '';
+  let turn = 0, detail = 1, still = '', pixel = false;
   function draw(distances, signal, moving, finishAt) {
     if (!loaded || gl.isContextLost()) return;
-    const ratio = Math.min(devicePixelRatio || 1, 1) * detail;
+    const ratio = pixel ? 1 / Math.max(2, Math.round(canvas.clientHeight / PIXEL_ROWS)) : Math.min(devicePixelRatio || 1, 1) * detail;
     const w = Math.max(1, Math.round(canvas.clientWidth * ratio)), h = Math.max(1, Math.round(canvas.clientHeight * ratio));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
 
@@ -1238,12 +1251,14 @@ const city = (() => {
     gl.uniform3fv(sky.u.signal, colour);
     gl.uniform3fv(sky.u.sun, SUN);
     gl.uniform1f(sky.u.tint, tint);
+    gl.uniform1f(sky.u.pixel, pixel ? 1 : 0);
     for (const prog of LIT) {
       const { p, u } = prog;
       gl.useProgram(p);
       gl.uniform3fv(u.signal, colour);
       gl.uniform3fv(u.sun, SUN);
       gl.uniform1f(u.tint, tint);
+      gl.uniform1f(u.pixel, pixel ? 1 : 0);
       gl.uniformMatrix4fv(u['lightView[0]'], false, lightMatrices);
       gl.uniform3fv(u.texel, texels);
       gl.uniform3fv(u.splits, SPLITS);
@@ -1264,6 +1279,7 @@ const city = (() => {
   let timed = 0, terrible = 0, smooth = 0;
   function resize(to) { detail = Math.max(.6, Math.min(1, to)); terrible = smooth = 0; }
   function frameTook(msPerFrame) {
+    if (pixel) return;                      // already very few pixels
     if (timed < times.length) times[timed++] = msPerFrame;
     terrible = msPerFrame > 45 ? terrible + 1 : 0;
     if (terrible >= 12) { resize(detail * .8); timed = 0; }
@@ -1278,5 +1294,6 @@ const city = (() => {
   }
 
   stream(0);
-  return { draw, frameTook, driveEnded, ready: loadScans() };
+  function setPixel(on) { pixel = on; }
+  return { draw, frameTook, driveEnded, setPixel, ready: loadScans() };
 })();

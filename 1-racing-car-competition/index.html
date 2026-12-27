@@ -59,6 +59,18 @@
   form button { background: var(--black); color: var(--white); font-weight: 700; }
   :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
 
+  /* Realistic or Pixel look, offered between races */
+  fieldset { display: none; border: 0; gap: .5rem; }
+  body[data-phase="setup"] fieldset, body[data-phase="finished"] fieldset { display: flex; }
+  legend { float: left; padding: .35rem .25rem; }
+  label { position: relative; padding: .35rem 1rem; border: 2px solid var(--ink); border-radius: 4px; cursor: pointer; }
+  label input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  label:has(:checked) { background: var(--black); color: var(--white); }
+  label:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 3px; }
+
+  body[data-look="pixel"] canvas { image-rendering: pixelated; }
+  body[data-look="pixel"] :is(main, button, label, .driver, kbd) { border-radius: 0; }
+
   .driver {
     position: absolute;
     bottom: 1.25rem;
@@ -102,6 +114,11 @@
   <form id="setup">
     <button disabled>Loading the city…</button>
   </form>
+  <fieldset id="look">
+    <legend>Look</legend>
+    <label><input type="radio" name="look" value="realistic">Realistic</label>
+    <label><input type="radio" name="look" value="pixel">Pixel</label>
+  </fieldset>
 </main>
 
 <section class="driver"><kbd>A</kbd><div><p class="name">Player 1</p><p class="score">0 of 7</p></div></section>
@@ -120,8 +137,8 @@ const STILL = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const BLOCK = 110;                          // metres between traffic lights
 const GAP = 8;                              // metres the second car stops behind the round's winner
 </script>
-<script src="textures.js?v=16"></script>
-<script src="city.js?v=16"></script>
+<script src="textures.js?v=17"></script>
+<script src="city.js?v=17"></script>
 <script>
 // ==================== The game ====================
 const $ = id => document.getElementById(id);
@@ -317,6 +334,21 @@ $('setup').addEventListener('submit', e => {
   document.activeElement.blur();
   newRace();
 });
+
+// The chosen look is remembered for next time. Storage can be blocked, so the game works without it.
+function setLook(look) {
+  document.body.dataset.look = look;
+  document.querySelector(`#look [value="${look}"]`).checked = true;
+  city.setPixel(look === 'pixel');
+  redraw();
+}
+$('look').addEventListener('change', e => {
+  setLook(e.target.value);
+  try { localStorage.setItem('look', e.target.value); } catch {}
+});
+let savedLook;
+try { savedLook = localStorage.getItem('look'); } catch {}
+setLook(savedLook === 'realistic' ? 'realistic' : 'pixel');
 
 addEventListener('resize', () => redraw());
 city.ready.catch(console.error).finally(() => {
